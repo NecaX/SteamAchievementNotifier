@@ -23,11 +23,11 @@ const blacklist = new Map<number,string>([
 ])
 
 const logged = {
-    exclusion: false,
-    activeuser: false,
-    binfile: false,
-    blacklist: false
+    activeuser: false
 }
+
+// Blacklisted/excluded AppIDs already logged, so the supervisor loop only logs them once per launch
+const skipped = new Set<number>()
 
 log.init("WORKER")
 sanhelper.errorhandler(log)
@@ -36,19 +36,31 @@ log.write("INFO",sanhelper.initlogger(path.join(sanhelper.appdata,"logs"),"sanhe
 
 window.localised = new Map<string,LocalisedObj>()
 
-const statsobj: StatsObj = {
-    appid: 0,
-    gamename: null
-}
-
-const workerinfo: WorkerInfo = {
+const idleinfo = (): WorkerInfo => ({
     appid: 0,
     gamename: null,
     steam3id: undefined,
     achnum: undefined,
     allunlocked: undefined,
     ra: false
+})
+
+// One tracker per running game. Notifications work for every tracker, but the single-game UI (Game Display, Stats/Game Timer windows, tray)
+// follows the "primary" tracker: the most recently started game, falling back to another running game when it exits
+type Tracker = {
+    info: WorkerInfo,
+    stats: StatsObj,
+    cache: Achievement[],
+    ready: boolean,
+    loggedbin: boolean
 }
+
+const trackers = new Map<number,Tracker>()
+let runningids = new Set<number>()
+
+// Always point at the primary tracker's objects (or idle placeholders), so IPC handlers below report the primary game
+let statsobj: StatsObj = { appid: 0, gamename: null }
+let workerinfo: WorkerInfo = idleinfo()
 
 ipcRenderer.on("appid",() => ipcRenderer.send("appid",workerinfo))
 
@@ -60,90 +72,139 @@ ipcRenderer.send("stats",statsobj)
 
 ipcRenderer.on("gametimer",() => ipcRenderer.send("gametimer",workerinfo))
 
+ipcRenderer.on("steam3id",(event,skipss?: boolean) => workerinfo.steam3id && ipcRenderer.send("steam3id",workerinfo.steam3id,skipss))
+
+const updatestats = (appid: number,stats: StatsObj | null) => {
+    const tracker = trackers.get(appid)
+    if (!stats || !tracker) return
+
+    Object.assign(tracker.stats,stats)
+    workerinfo.appid === appid && ipcRenderer.send("stats",statsobj,true)
+}
+
+ipcRenderer.on("steamlang",async () => {
+    for (const [appid,tracker] of trackers) {
+        tracker.ready && updatestats(appid,await utils.stats.update(tracker.info,tracker.cache))
+    }
+})
+
+const setprimary = (tracker: Tracker | null) => {
+    // Stop the previous game's Game Timer before switching, as it only supports one game at a time
+    if (workerinfo.appid && tracker) {
+        workerinfo = idleinfo()
+        ipcRenderer.emit("gametimer")
+    }
+
+    workerinfo = tracker?.info ?? idleinfo()
+    statsobj = tracker?.stats ?? { appid: 0, gamename: null }
+    window.cachedata = tracker?.cache
+
+    ipcRenderer.send("stats",statsobj,!!tracker?.stats.achievements)
+    ipcRenderer.send("workeractive",!!tracker)
+    ipcRenderer.emit("appid",null,workerinfo)
+    ipcRenderer.emit("gametimer")
+}
+
+const drop = (appid: number) => {
+    trackers.delete(appid)
+
+    // Last game exited: restart the Worker as before (resets state and clears the cached `gameicon.png`)
+    if (!trackers.size) {
+        workerinfo.appid === appid && setprimary(null)
+        return ipcRenderer.send("validateworker")
+    }
+
+    if (workerinfo.appid !== appid) return
+
+    setprimary([...trackers.values()].filter(tracker => tracker.ready).pop() ?? null)
+}
+
 const startidle = () => {
-    try {
-        log.write("INFO","Idle loop started")
-        ipcRenderer.send("workeractive",false)
+    log.write("INFO","Idle loop started")
+    ipcRenderer.send("workeractive",false)
 
-        const timer = setInterval(() => {
+    setInterval(() => {
+        try {
             const { pollrate, noiconcache, exclusions, inclusionlist } = sanconfig.get().store
-            const { appid, gamename } = sanhelper.gameinfo as AppInfo
-            
-            if (!appid) {
-                for (const key of Object.keys(logged) as (keyof typeof logged)[]) {
-                    logged[key] = false
-                }
-                
-                return
-            }
+            const games = (process.platform === "linux" ? steam.getrunninggames(sanhelper.steampath) : sanhelper.allgames).filter(game => game.appid)
+            runningids = new Set(games.map(game => game.appid))
 
-            if (blacklist.has(appid)) {
-                if (!logged.blacklist) {
+            for (const appid of skipped) !runningids.has(appid) && skipped.delete(appid)
+            if (!games.length) logged.activeuser = false
+
+            for (const { appid, gamename } of games) {
+                if (trackers.has(appid) || skipped.has(appid)) continue
+
+                if (blacklist.has(appid)) {
                     const appname = blacklist.get(appid)
                     log.write("INFO",`AppID ${appid}${appname ? ` (${appname})` : ""} is blacklisted`)
-                    logged.blacklist = true
+                    skipped.add(appid)
+                    continue
                 }
 
-                return
-            }
-            
-            const match = inclusionlist ? !exclusions.includes(appid) : exclusions.includes(appid)
-    
-            if (match) {
-                if (!logged.exclusion) {
+                const match = inclusionlist ? !exclusions.includes(appid) : exclusions.includes(appid)
+
+                if (match) {
                     log.write("INFO",`AppID ${appid} ${inclusionlist ? "not in In" : "in Ex"}clusion List`)
-                    logged.exclusion = true
+                    skipped.add(appid)
+                    continue
                 }
 
-                return
-            }
-            
-            const allusers = steam.getallusers(sanhelper.steampath)
-            const user = steam.getcurrentuser(allusers,sanhelper.activesteamuser)
-            
-            if (!user) {
-                if (!logged.activeuser) {
-                    log.write("WARN","No active Steam user found")
-                    logged.activeuser = true
+                const allusers = steam.getallusers(sanhelper.steampath)
+                const user = steam.getcurrentuser(allusers,sanhelper.activesteamuser)
+
+                if (!user) {
+                    if (!logged.activeuser) {
+                        log.write("WARN","No active Steam user found")
+                        logged.activeuser = true
+                    }
+
+                    return
                 }
 
-                return
+                log.write("INFO",`AppID ${appid} detected - initialising...`)
+
+                trackers.set(appid,{
+                    info: { ...idleinfo(), appid, gamename },
+                    stats: { appid, gamename: gamename ?? null },
+                    cache: [],
+                    ready: false,
+                    loggedbin: false
+                })
+
+                const appinfo: AppInfo = {
+                    appid,
+                    gamename,
+                    pollrate: typeof pollrate !== "number" ? 250 : (pollrate < 50 ? 50 : pollrate),
+                    noiconcache: noiconcache
+                }
+
+                ;(async () => await startsan(user,appinfo))()
             }
-            
-            clearInterval(timer)
-            
-            log.write("INFO",`AppID ${appid} detected - initialising...`)
-            
-            const appinfo: AppInfo = {
-                appid,
-                gamename,
-                pollrate: typeof pollrate !== "number" ? 250 : (pollrate < 50 ? 50 : pollrate),
-                noiconcache: noiconcache
-            }
-            
-            ;(async () => await startsan(user,appinfo))()
-        },1000)
-    } catch (err) {
-        log.write("WARN",(err as Error).message)
-    }
+        } catch (err) {
+            log.write("WARN",(err as Error).message)
+        }
+    },1000)
 }
 
 const startsan = async (user: SteamUser,appinfo: AppInfo) => {
-    try {
-        window.localised.clear()
-    
-        const { steam3id, steam64id, personaname } = user
-        const { appid, gamename, pollrate, noiconcache } = appinfo
+    const { appid } = appinfo
+    const tracker = trackers.get(appid)
+    if (!tracker) return
 
-        // Handles game exits/AppID changes if `UserGameStats_<steam3id>_<appid>.bin` cannot be found and triggers early return
-        if (sanhelper.gameinfo.appid !== appid) {
+    try {
+        const { steam3id, steam64id, personaname } = user
+        const { gamename, pollrate, noiconcache } = appinfo
+
+        // Handles game exits if `UserGameStats_<steam3id>_<appid>.bin` cannot be found and triggers early return
+        if (!runningids.has(appid)) {
             log.write("INFO",utils.game.createinfo({
                 gamename: gamename ?? "???",
                 appid,
                 pollrate: pollrate ?? 250
             },"exited"))
             
-            ipcRenderer.send("validateworker")
+            drop(appid)
             return
         }
         
@@ -155,11 +216,11 @@ const startsan = async (user: SteamUser,appinfo: AppInfo) => {
 
         for (const binfile of Object.values(binfiles)) {
             if (!fs.existsSync(binfile)) {
-                if (!logged.binfile) {
+                if (!tracker.loggedbin) {
                     log.write("INFO",`"${binfile}" not found - retrying...`)
-                    logged.binfile = true
+                    tracker.loggedbin = true
 
-                    ipcRenderer.send("nostats",{ appid, gamename, achnum: 0 } as WorkerInfo) // If no stats file for the current AppID exists, set `sanlogo_inactive` icon in `listeners.ts`
+                    !workerinfo.appid && ipcRenderer.send("nostats",{ appid, gamename, achnum: 0 } as WorkerInfo) // If no stats file for the current AppID exists, set `sanlogo_inactive` icon in `listeners.ts`
                 }
                 
                 setTimeout(() => startsan(user,appinfo),1000)
@@ -176,7 +237,7 @@ const startsan = async (user: SteamUser,appinfo: AppInfo) => {
         log.write("INFO",`Achievement data for ${personaname} (${steam3id}) parsed successfully`)
 
         let cache = await sanachievement.cachedata(appid,userstats,schema)
-        window.cachedata = cache
+        tracker.cache = cache
 
         log.write("INFO",utils.game.createinfo({
             gamename: gamename ?? "???",
@@ -193,34 +254,22 @@ const startsan = async (user: SteamUser,appinfo: AppInfo) => {
         //     }
         // })
 
-        Object.assign(workerinfo,{
+        Object.assign(tracker.info,{
             appid: appid,
             steam3id: steam3id,
             achnum: cache.length,
-            gamename: gamename
+            gamename: gamename,
+            allunlocked: cache.every(ach => ach.unlocked)
         })
-        
-        ipcRenderer.emit("appid",null,workerinfo)
-        ipcRenderer.on("steam3id",(event,skipss?: boolean) => ipcRenderer.send("steam3id",steam3id,skipss))
-        ipcRenderer.send("workeractive",true)
 
-        const updatestats = async (stats: StatsObj | null) => {
-            if (!stats) return
-
-            Object.assign(statsobj,stats)
-            ipcRenderer.send("stats",statsobj,true)
-        }
-        
-        ;(async () => await updatestats(await utils.stats.update(workerinfo,cache)))()
-        ipcRenderer.on("steamlang",async () => await updatestats(await utils.stats.update(workerinfo,cache)))
-        
-        workerinfo.allunlocked = cache.every(ach => ach.unlocked)
-        ipcRenderer.emit("gametimer")
+        tracker.ready = true
+        setprimary(tracker)
+        ;(async () => updatestats(appid,await utils.stats.update(tracker.info,cache)))()
 
         let processing = false
 
         const gameloop = async () => {
-            if (!sanhelper.gameinfo.appid) {
+            if (!runningids.has(appid)) {
                 log.write("INFO",utils.game.createinfo({
                     gamename: gamename ?? "???",
                     appid,
@@ -228,25 +277,7 @@ const startsan = async (user: SteamUser,appinfo: AppInfo) => {
                 },"exited"))
 
                 clearInterval(timer)
-
-                Object.assign(workerinfo,{
-                    appid: 0,
-                    gamename: null,
-                    steam3id: undefined,
-                    achnum: undefined,
-                    allunlocked: undefined
-                })
-
-                Object.assign(statsobj,{
-                    appid: 0,
-                    gamename: null
-                })
-
-                ipcRenderer.send("stats",statsobj)
-                ipcRenderer.send("workeractive",false)
-                ipcRenderer.emit("appid",null,workerinfo)
-                ipcRenderer.emit("gametimer")
-                ipcRenderer.send("validateworker")
+                drop(appid)
                 
                 return
             }
@@ -285,7 +316,8 @@ const startsan = async (user: SteamUser,appinfo: AppInfo) => {
             if (!unlocked.length) return
 
             cache = live
-            window.cachedata = live
+            tracker.cache = live
+            if (workerinfo.appid === appid) window.cachedata = live
             
             const config = sanconfig.get()
             const { rarity, semirarity, trophymode, lang } = config.store
@@ -302,7 +334,7 @@ const startsan = async (user: SteamUser,appinfo: AppInfo) => {
                     
                     const valid = achievement.percent >= 0 // -1: Percentages unavailable
                     const type = valid && achievement.percent <= rarity ? "rare" : (trophymode && valid && achievement.percent <= semirarity && achievement.percent > rarity ? "semi" : "main")
-                    const localised = await utils.localised.obj(steam3id,achievement)
+                    const localised = await utils.localised.obj(appid,steam3id,achievement)
 
                     const notify = sannotify.show(appid,{
                         type,
@@ -325,10 +357,10 @@ const startsan = async (user: SteamUser,appinfo: AppInfo) => {
                     log.write("INFO",`Unlocked "${notify.type}" achievement: "${notify.apiname}"`)
 
                     ;(async () => {
-                        statsobj.achievements = !config.get("steamlang") ? live : await Promise.all(
+                        tracker.stats.achievements = !config.get("steamlang") ? live : await Promise.all(
                             live.map(async achievement => {
                                 const achievementcopy = { ...achievement }
-                                const localised = window.localised.get(achievementcopy.apiname) || await utils.localised.obj(steam3id,achievementcopy)
+                                const localised = window.localised.get(`${appid}_${achievementcopy.apiname}`) || await utils.localised.obj(appid,steam3id,achievementcopy)
         
                                 for (const key of Object.keys(localised)) {
                                     achievementcopy[key as "name" | "desc"] = localised[key as "name" | "desc"] || achievementcopy[key as "name" | "desc"]
@@ -344,8 +376,8 @@ const startsan = async (user: SteamUser,appinfo: AppInfo) => {
             }
             
             const allunlocked = live.every(achievement => achievement.unlocked)
-            workerinfo.allunlocked = allunlocked
-            ipcRenderer.emit("gametimer")
+            tracker.info.allunlocked = allunlocked
+            workerinfo.appid === appid && ipcRenderer.emit("gametimer")
 
             if (config.get("setplat") && !allunlocked) {
                 for (const groupid of sanachievement.getcompletedsets(live,unlocked)) {
@@ -390,9 +422,9 @@ const startsan = async (user: SteamUser,appinfo: AppInfo) => {
 
         const timer = setInterval(gameloop,pollrate ?? 250)
     } catch (err) {
-        log.write("ERROR",`Error tracking achievement data: ${(err as Error).message}`)
-        log.write("WARN","Restarting Worker process in 5 seconds...")
-        setTimeout(() => ipcRenderer.send("validateworker"),5000)
+        log.write("ERROR",`Error tracking achievement data for AppID ${appid}: ${(err as Error).message}`)
+        log.write("WARN",`Retrying AppID ${appid} in 5 seconds...`)
+        setTimeout(() => drop(appid),5000) // Supervisor loop re-detects and restarts the tracker without affecting other running games
     }
 }
 

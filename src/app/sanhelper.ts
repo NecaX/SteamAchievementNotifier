@@ -92,7 +92,7 @@ export const sanhelper = {
     },
     get steampath(): string { return sanhelper_rs.getSteamPath() },
     get activesteamuser(): number | null { return sanhelper_rs.getSteamActiveUser() },
-    get gameinfo(): AppInfo { return sanhelper_rs.getAppInfo()[0] },
+    get allgames(): AppInfo[] { return sanhelper_rs.getAppInfo() },
     getgamenamefromappid: async (appid: number) => {
         if (appid < 100) return undefined
         const url = `https://store.steampowered.com/api/appdetails?appids=${appid}`

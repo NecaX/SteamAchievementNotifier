@@ -6,6 +6,8 @@ import { log } from "./log"
 
 const steam64base = 76561197960265728n
 
+const gamenames = new Map<number,string | null>()
+
 export const steamiconurls = [
     "cdn.akamai.steamstatic.com/steamcommunity/public",
     "shared.fastly.steamstatic.com/community_assets"
@@ -93,6 +95,31 @@ export const steam = {
         } catch (err) {
             log.write("WARN",`Unable to parse "${filename}": ${(err as Error).message}`)
         }
+    },
+    // Linux: the native `getAppInfo()` only returns the first running game, so scan every process for the "AppId=<appid>" arg Steam launches games with
+    getrunninggames: (steampath: string): AppInfo[] => {
+        const appids = new Set<number>()
+
+        for (const pid of fs.readdirSync("/proc").filter(dir => /^\d+$/.test(dir))) {
+            try {
+                const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`,"utf8")
+                if (cmdline.includes("Install")) continue // Same filter as the native module (skips Steam install scripts)
+
+                for (const [,appid] of cmdline.matchAll(/AppId=(\d+)/gi)) Number(appid) && appids.add(Number(appid))
+            } catch {} // Process exited mid-scan
+        }
+
+        return [...appids].map(appid => ({ appid, gamename: steam.getgamename(steampath,appid) }))
+    },
+    getgamename: (steampath: string,appid: number) => {
+        if (!gamenames.has(appid)) {
+            const libraries = Object.values<any>(steam.parsevdf(path.join(steampath,"steamapps","libraryfolders.vdf"))?.libraryfolders ?? {})
+            const manifest = libraries.map(library => path.join(library.path,"steamapps",`appmanifest_${appid}.acf`)).find(fs.existsSync)
+
+            gamenames.set(appid,(manifest && steam.parsevdf(manifest)?.AppState?.name) || null)
+        }
+
+        return gamenames.get(appid)!
     },
     getplaytime: (user: SteamUser,appid: number,steampath: string) => {
         const localconfig = path.join(steampath,"userdata",`${user.steam3id}`,"config","localconfig.vdf")

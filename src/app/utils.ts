@@ -82,11 +82,11 @@ export const utils = {
                 return null
             }
         },
-        data: async (steam3id: number,apiname: string,key: "name" | "description",maxretries: number) => {
+        data: async (appid: number,steam3id: number,apiname: string,key: "name" | "description",maxretries: number) => {
             // JSON file only has a certain number of pre-added achievement objects (usually only 12 for...some reason).
             // Any missing achievements are added to this file only after they are unlocked, which is why we need a "retries" system
             let retries = 0
-            const jsonpath = path.join(sanhelper.steampath,"userdata",`${steam3id}`,"config","librarycache",`${sanhelper.gameinfo.appid}.json`)
+            const jsonpath = path.join(sanhelper.steampath,"userdata",`${steam3id}`,"config","librarycache",`${appid}.json`)
             const err = `Unable to locate "${key}" for "${apiname}" in "${jsonpath}"`
 
             try {
@@ -109,7 +109,7 @@ export const utils = {
                 return null
             }
         },
-        obj: async (steam3id: number,achievement: Achievement) => {
+        obj: async (appid: number,steam3id: number,achievement: Achievement) => {
             const config = sanconfig.get()
             const steamlang = config.get("steamlang")
             const maxlang = config.get("maxsteamlangretries")
@@ -121,10 +121,10 @@ export const utils = {
     
             for (const prop of (["name","description"] as const)) {
                 const key = prop === "name" ? "name" : "desc"
-                obj[key] = steamlang ? await utils.localised.data(steam3id,achievement.apiname,prop,maxlang) : null
+                obj[key] = steamlang ? await utils.localised.data(appid,steam3id,achievement.apiname,prop,maxlang) : null
             }
     
-            window.localised.set(achievement.apiname,obj)
+            window.localised.set(`${appid}_${achievement.apiname}`,obj) // Keyed by AppID: multiple games can be tracked at once
     
             return obj
         }
@@ -145,7 +145,7 @@ export const utils = {
                 gamename,
                 achievements: !steamlang ? achievements : await Promise.all(achievements.map(async achievement => {
                     const achievementcopy = { ...achievement }
-                    const localised = await utils.localised.obj(steam3id,achievementcopy)
+                    const localised = await utils.localised.obj(appid,steam3id,achievementcopy)
     
                     for (const key of Object.keys(localised)) {
                         achievementcopy[key as "name" | "desc"] = localised[key as "name" | "desc"] || achievementcopy[key as "name" | "desc"]

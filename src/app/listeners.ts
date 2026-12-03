@@ -396,7 +396,11 @@ export const listeners = {
 
             trackwin.loadFile(config.get("usecustomfiles") ? path.join(sanhelper.appdata,"customfiles","dist","app","trackwin.html") : path.join(__root,"dist","app","trackwin.html"))
 
-            ipcMain.once("trackwinready",async () => {
+            // Only handle this window's own "trackwinready": several "Now Tracking" windows can spawn at once when multiple games are detected
+            const ontrackwinready = async (event: Electron.IpcMainEvent) => {
+                if (trackwin.isDestroyed() || event.sender !== trackwin.webContents) return
+                ipcMain.off("trackwinready",ontrackwinready)
+
                 const { width, height } = trackwin.getBounds()
                 const bounds = setnotifybounds({ width: width, height: height },null) as { width: number, height: number, x: number, y: number }
 
@@ -404,7 +408,7 @@ export const listeners = {
                     trackwin.webContents.send("gamename",await language.get("nowtracking"),gamename,gamearticon,gameartlibhero)
                     shownotify(trackwin,bounds,false,config.get("nowtracking"))
     
-                    return setTimeout(() => trackwin.webContents.send("trackwinclose"),4500)
+                    return setTimeout(() => !trackwin.isDestroyed() && trackwin.webContents.send("trackwinclose"),4500)
                 }
 
                 const steampath = sanhelper.steampath
@@ -442,9 +446,17 @@ export const listeners = {
 
                     sendtrackinfo(gamename,gamearticon ?? icon,gameartlibhero)
                 }
-            })
+            }
 
-            ipcMain.once("trackwinclose",() => trackwin.destroy())
+            ipcMain.on("trackwinready",ontrackwinready)
+
+            const ontrackwinclose = (event: Electron.IpcMainEvent) => {
+                if (event.sender !== trackwin.webContents) return
+                ipcMain.off("trackwinclose",ontrackwinclose)
+                trackwin.destroy()
+            }
+
+            ipcMain.on("trackwinclose",ontrackwinclose)
         })
 
         ipcMain.on("trackwinerror",(event,err) => log.write("ERROR",err))
