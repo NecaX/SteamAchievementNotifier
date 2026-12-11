@@ -317,7 +317,15 @@ export const sanhelper = {
         window.addEventListener("keydown",keydown)
         const timer = setTimeout(stop,5000)
     },
-    updategamelbl: async (gamename: string | null) => document.querySelector(".rect#game > span")!.textContent = gamename || await language.get("game",["app","content"]),
+    updategamelbl: async (gamename: string | null) => {
+        // Several Steam games tracked: list them all (one per line), unless the label is showing an RA game instead
+        const gamelist = (window as any).gamelist as string[] | undefined
+        const label = gamename && gamelist && gamelist.length > 1 && gamelist.includes(gamename) ? gamelist.join("\n") : gamename
+
+        const span = document.querySelector(".rect#game > span")!
+        span.parentElement!.toggleAttribute("multi",label !== gamename)
+        span.textContent = label || await language.get("game",["app","content"])
+    },
     steamlang: () => ipcRenderer.send("steamlang"),
     get linuxshortcut(): string {
         return [

@@ -88,6 +88,11 @@ ipcRenderer.on("steamlang",async () => {
     }
 })
 
+// Names of all tracked games, shown one per line in the main window's Game Display
+const sendgamelist = () => ipcRenderer.send("gamelist",[...trackers.values()].filter(tracker => tracker.ready).map(tracker => tracker.info.gamename || `AppID ${tracker.info.appid}`))
+
+sendgamelist() // Clears any stale list from a previous Worker process
+
 const setprimary = (tracker: Tracker | null) => {
     // Stop the previous game's Game Timer before switching, as it only supports one game at a time
     if (workerinfo.appid && tracker) {
@@ -103,10 +108,12 @@ const setprimary = (tracker: Tracker | null) => {
     ipcRenderer.send("workeractive",!!tracker)
     ipcRenderer.emit("appid",null,workerinfo)
     ipcRenderer.emit("gametimer")
+    sendgamelist()
 }
 
 const drop = (appid: number) => {
     trackers.delete(appid)
+    sendgamelist()
 
     // Last game exited: restart the Worker as before (resets state and clears the cached `gameicon.png`)
     if (!trackers.size) {

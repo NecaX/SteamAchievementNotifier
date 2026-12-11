@@ -25,6 +25,7 @@ declare global {
         steam3id: number,
         achnum?: number,
         gamename: string | null,
+        gamelist?: string[],
         type: NotifyType | null,
         update: Function,
         availabletest: Function,
@@ -981,6 +982,11 @@ ipcRenderer.on("gamedisplay",(event,gamedisplay: GameDisplayInfo) => {
     window.achnum = gamedisplay.achnum
 
     gamelbl.parentElement!.toggleAttribute("novalue",!window.gamename)
+    sanhelper.updategamelbl(window.gamename)
+})
+
+ipcRenderer.on("gamelist",(event,gamelist: string[]) => {
+    window.gamelist = gamelist
     sanhelper.updategamelbl(window.gamename)
 })
 

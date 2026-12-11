@@ -361,6 +361,7 @@ export const listeners = {
 
         // plugins.listeners.main(win)
         
+        ipcMain.on("gamelist",(event,gamelist: string[]) => win.webContents.send("gamelist",gamelist))
         ipcMain.on("runningappid",event => event.reply("runningappid",appid || 0))
         ipcMain.on("workeractive",(event,value: boolean) => win.webContents.send("workeractive",value))
 
